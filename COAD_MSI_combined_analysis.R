@@ -1,31 +1,45 @@
 # =============================================================================
 # QBIO 490 Fall 2026 Final Project: TCGA Colon Adenocarcinoma (TCGA-COAD)
-# Part: Clinical and RNA-seq comparison of MSI-high vs microsatellite-stable tumors
+# Combined analysis: MSI-high (MSI-H) vs microsatellite-stable (MSS) colon tumors
 #
 # Research question
-#   Which clinical and transcriptomic features distinguish MSI-high (MSI-H) from
-#   microsatellite-stable (MSS) colon tumors? MSI-H tumors have defective DNA mismatch
-#   repair, accumulate many mutations, and respond to immune-checkpoint therapy; most MSS
-#   tumors do not. This script tests (1) which clinical features are enriched in MSI-H
-#   tumors and (2) whether MSI-H tumors are more immune-active, and whether MSS tumors
-#   instead show stronger TGF-beta stromal signaling.
+#   Which genomic, epigenomic, clinical and transcriptomic features distinguish MSI-high
+#   from microsatellite-stable colon tumors? MSI-H tumors have defective DNA mismatch repair
+#   (often because the MLH1 promoter is methylated), accumulate many mutations, and respond
+#   to immune-checkpoint therapy; most MSS tumors do not.
+#
+# The script has two parts, each written by a group member and run one after the other:
+#   Part A  Mutation and methylation (Noah, GitHub nmkim28)
+#           A1-A3  tumor mutation burden and co-oncoplot of driver genes (MAF)
+#           A4-A6  MLH1 promoter methylation vs MLH1 expression (450K methylation + RNA-seq)
+#   Part B  Clinical and RNA-seq (Rei, GitHub Reishuen)
+#           B1-B4  clinical features enriched in MSI-H tumors (forest plot)
+#           B5-B6  immune, checkpoint and TGF-beta stromal expression (box plots)
+#   Each part builds its own MSI table and data objects, so the parts do not depend on
+#   each other's variables.
 #
 # Data (all downloaded by this script from the NCI Genomic Data Commons via TCGAbiolinks)
-#   - Clinical:  TCGA-COAD Clinical Supplement, BCR Biotab format (patient table)
-#   - RNA-seq:   TCGA-COAD Gene Expression Quantification, STAR - Counts workflow
-#   - MSI status: curated TCGA colorectal subtype calls (TCGA Network, Nature 2012),
-#                 bundled with TCGAbiolinks and read with TCGAquery_subtype()
+#   - Mutations:   Masked Somatic Mutation (MAF), Aliquot Ensemble Somatic Variant Merging and Masking
+#   - Methylation: DNA methylation beta values, Illumina HumanMethylation450
+#   - RNA-seq:     Gene Expression Quantification, STAR - Counts workflow
+#   - Clinical:    Clinical Supplement, BCR Biotab format (patient table)
+#   - MSI status:  curated TCGA colorectal subtype calls (TCGA Network, Nature 2012),
+#                  bundled with TCGAbiolinks and read with TCGAquery_subtype()
 #
 # Outputs (written to the "outputs" folder next to this script)
-#   Figure1_clinical_features_MSIH_vs_MSS.png       forest plot of 9 clinical features
-#   Figure1_clinical_features_MSIH_vs_MSS_stats.csv odds ratios, 95% CIs, p- and q-values
-#   Figure2_immune_expression_MSIH_vs_MSS.png       12-panel immune/checkpoint/stromal plot
-#   Figure2_immune_expression_MSIH_vs_MSS_stats.csv group medians, p- and q-values
+#   tmb_violin.png                                   Part A: tumor mutation burden by MSI status
+#   cooncoplot_msi_mss.png                           Part A: driver-gene mutations, MSI-H vs MSS
+#   mlh1_meth_vs_expr.png                            Part A: MLH1 promoter methylation vs expression
+#   Figure1_clinical_features_MSIH_vs_MSS.png        Part B: forest plot of 9 clinical features
+#   Figure1_clinical_features_MSIH_vs_MSS_stats.csv  Part B: odds ratios, 95% CIs, p- and q-values
+#   Figure2_immune_expression_MSIH_vs_MSS.png        Part B: 12-panel immune/checkpoint/stromal plot
+#   Figure2_immune_expression_MSIH_vs_MSS_stats.csv  Part B: group medians, p- and q-values
 #
 # How to run
-#   RStudio: open this file and click "Source".  Terminal: Rscript COAD_MSI_clinical_RNAseq_analysis.R
+#   RStudio: open this file and click "Source".  Terminal: Rscript COAD_MSI_combined_analysis.R
 #   Runs from a clean R session: missing packages are installed automatically.
-#   The first run downloads ~0.7 GB and takes roughly 10-20 minutes; later runs reuse the download.
+#   The first run downloads ~7 GB (mostly methylation and RNA-seq) and takes roughly 45-60 minutes;
+#   later runs reuse the downloads and the .rds caches saved in outputs/ and take a few minutes.
 # =============================================================================
 
 
@@ -33,11 +47,21 @@
 options(repos = c(CRAN = "https://cloud.r-project.org"))
 if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
 if (!require("TCGAbiolinks", quietly = TRUE)) BiocManager::install("TCGAbiolinks", update = FALSE, ask = FALSE)
+if (!require("maftools", quietly = TRUE)) BiocManager::install("maftools", update = FALSE, ask = FALSE)
 if (!require("SummarizedExperiment", quietly = TRUE)) BiocManager::install("SummarizedExperiment", update = FALSE, ask = FALSE)
+if (!require("GenomicRanges", quietly = TRUE)) BiocManager::install("GenomicRanges", update = FALSE, ask = FALSE)
+# sesame and sesameData supply the probe annotation GDCprepare needs to build the methylation
+# object (A4); they also install AnnotationHub and ExperimentHub, which that step uses
+if (!require("sesameData", quietly = TRUE)) BiocManager::install("sesameData", update = FALSE, ask = FALSE)
+if (!require("sesame", quietly = TRUE)) BiocManager::install("sesame", update = FALSE, ask = FALSE)
 if (!require("ggplot2", quietly = TRUE)) install.packages("ggplot2")
+if (!require("data.table", quietly = TRUE)) install.packages("data.table")
 library(TCGAbiolinks)          # GDC queries/downloads and TCGA subtype tables
-library(SummarizedExperiment)  # container returned by GDCprepare for RNA-seq
+library(maftools)              # mutation (MAF) summaries and oncoplots
+library(SummarizedExperiment)  # container returned by GDCprepare for RNA-seq and methylation
+library(GenomicRanges)         # genomic intervals (MLH1 promoter region)
 library(ggplot2)               # plotting
+library(data.table)            # fast reading of the MAF files
 
 
 # ---- 2. Create the outputs folder and set it as the working directory -------
@@ -63,7 +87,211 @@ dir.create(outputs_dir, showWarnings = FALSE)
 setwd(outputs_dir)
 cat("Writing outputs to:", outputs_dir, "\n")
 
-# Shared plot style used by both figures: MSS in blue, MSI-H in red
+# The GDC server occasionally answers a download chunk with "internal server error", which
+# makes GDCdownload stop with an error. Files already downloaded are kept and skipped on the
+# next attempt, so retrying simply resumes the download. All downloads below use this wrapper.
+gdc_download <- function(query, ..., tries = 5) {
+  for (i in seq_len(tries)) {
+    ok <- tryCatch({ GDCdownload(query, ...); TRUE }, error = function(e) {
+      message("GDCdownload failed (", conditionMessage(e), "); attempt ", i, " of ", tries)
+      FALSE
+    })
+    unlink(list.files(pattern = "\\.tar\\.gz$"))   # remove partial archives left by a failed chunk
+    if (ok) return(invisible(TRUE))
+    Sys.sleep(30)
+  }
+  stop("GDC download failed after ", tries, " attempts; the GDC may be down. Rerun the script later.")
+}
+
+
+# =============================================================================
+# PART A. Mutation and methylation (Noah)
+# =============================================================================
+
+# ---- A1. MSI status ---------------------------------------------------------
+# MSI calls from the curated TCGA colorectal subtype table; MSI-low and not-evaluable
+# tumors are dropped so the comparison is MSI-H vs MSS only.
+sub <- TCGAquery_subtype(tumor = "coad")
+sub <- sub[sub$MSI_status %in% c("MSI-H", "MSS"), ]
+
+msi <- data.frame(patient = sub$patient,
+                  MSI = factor(sub$MSI_status, levels = c("MSS", "MSI-H")))
+print(table(msi$MSI))
+
+
+# ---- A2. Mutation data ------------------------------------------------------
+# GDCprepare runs out of memory on these files, so the MAFs are read directly with only
+# the columns maftools needs. Only primary tumors (sample code "01") are kept.
+# The combined table is cached as coad_maf_df.rds so later runs skip this step.
+if (file.exists("coad_maf_df.rds")) {
+  maf_df <- readRDS("coad_maf_df.rds")
+} else {
+  maf_query <- GDCquery(project = "TCGA-COAD",
+                        data.category = "Simple Nucleotide Variation",
+                        access = "open",
+                        data.type = "Masked Somatic Mutation",
+                        workflow.type = "Aliquot Ensemble Somatic Variant Merging and Masking")
+  gdc_download(maf_query)
+
+  maf_files <- list.files("GDCdata/TCGA-COAD", pattern = "\\.maf\\.gz$",
+                          recursive = TRUE, full.names = TRUE)
+  maf_cols <- c("Hugo_Symbol", "Chromosome", "Start_Position", "End_Position",
+                "Reference_Allele", "Tumor_Seq_Allele2", "Variant_Classification",
+                "Variant_Type", "Tumor_Sample_Barcode")
+  maf_df <- rbindlist(lapply(maf_files, fread, skip = "Hugo_Symbol", select = maf_cols))
+  maf_df <- maf_df[substr(maf_df$Tumor_Sample_Barcode, 14, 15) == "01", ]
+  saveRDS(maf_df, "coad_maf_df.rds")
+}
+
+maf_clin <- data.frame(Tumor_Sample_Barcode = msi$patient, MSI = msi$MSI)
+maf_obj <- read.maf(maf = maf_df, clinicalData = maf_clin, isTCGA = TRUE, verbose = FALSE)
+
+
+# ---- A3a. Plot 1: tumor mutation burden (TMB) -------------------------------
+# TMB = nonsynonymous mutations per Mb, assuming a ~38 Mb exome. MSS tumors with a POLE
+# mutation and TMB > 50 are marked as POLE ultramutated (hypermutated without MSI).
+counts <- getSampleSummary(maf_obj)
+tmb_df <- data.frame(patient = as.character(counts$Tumor_Sample_Barcode),
+                     tmb = counts$total / 38)
+tmb_df <- merge(tmb_df, msi, by = "patient")
+
+pole_pts <- unique(as.character(maf_obj@data$Tumor_Sample_Barcode[maf_obj@data$Hugo_Symbol == "POLE"]))
+tmb_df$POLE <- ifelse(tmb_df$patient %in% pole_pts & tmb_df$MSI == "MSS" & tmb_df$tmb > 50,
+                      "POLE ultramutated", "other")
+
+print(table(tmb_df$MSI))
+print(tapply(tmb_df$tmb, tmb_df$MSI, median))
+tmb_test <- wilcox.test(tmb ~ MSI, data = tmb_df)   # Wilcoxon rank-sum test, MSI-H vs MSS
+print(tmb_test)
+
+n_mss <- sum(tmb_df$MSI == "MSS")
+n_msih <- sum(tmb_df$MSI == "MSI-H")
+
+p1 <- ggplot(tmb_df, aes(x = MSI, y = tmb, fill = MSI)) +
+  geom_violin(alpha = 0.5) +
+  geom_jitter(aes(shape = POLE), width = 0.12, size = 1.6) +
+  scale_y_log10() +
+  scale_fill_manual(values = c("MSS" = "grey60", "MSI-H" = "firebrick")) +
+  scale_shape_manual(values = c("other" = 16, "POLE ultramutated" = 17), name = NULL) +
+  labs(x = NULL, y = "TMB (mutations/Mb, log scale)",
+       title = "Tumor mutation burden by MSI status",
+       subtitle = paste0("MSS n = ", n_mss, ", MSI-H n = ", n_msih,
+                         "; Wilcoxon p = ", signif(tmb_test$p.value, 3))) +
+  theme_bw() +
+  guides(fill = "none")
+print(p1)
+ggsave("tmb_violin.png", p1, width = 6, height = 5, dpi = 300)
+
+
+# ---- A3b. Plot 2: co-oncoplot -----------------------------------------------
+# Side-by-side oncoplots of common colorectal driver genes and MSI-associated genes
+# (ACVR2A, RNF43, B2M, JAK1) in MSI-H vs MSS tumors.
+in_maf <- as.character(counts$Tumor_Sample_Barcode)
+msih_maf <- subsetMaf(maf_obj, tsb = intersect(msi$patient[msi$MSI == "MSI-H"], in_maf))
+mss_maf <- subsetMaf(maf_obj, tsb = intersect(msi$patient[msi$MSI == "MSS"], in_maf))
+
+genes <- c("APC", "TP53", "KRAS", "PIK3CA", "BRAF", "FBXW7", "SMAD4",
+           "ACVR2A", "RNF43", "B2M", "JAK1", "POLE")
+
+coOncoplot(m1 = msih_maf, m2 = mss_maf, m1Name = "MSI-H", m2Name = "MSS",
+           genes = genes, removeNonMutated = FALSE)
+
+png("cooncoplot_msi_mss.png", width = 10, height = 7, units = "in", res = 300)
+coOncoplot(m1 = msih_maf, m2 = mss_maf, m1Name = "MSI-H", m2Name = "MSS",
+           genes = genes, removeNonMutated = FALSE)
+dev.off()
+
+
+# ---- A4. Methylation --------------------------------------------------------
+# 450K beta values for primary tumors, cached as coad_meth_se.rds so later runs skip this step.
+if (file.exists("coad_meth_se.rds")) {
+  meth_se <- readRDS("coad_meth_se.rds")
+} else {
+  meth_query <- GDCquery(project = "TCGA-COAD",
+                         data.category = "DNA Methylation",
+                         data.type = "Methylation Beta Value",
+                         platform = "Illumina Human Methylation 450")
+  gdc_download(meth_query, files.per.chunk = 20)
+  meth_se <- GDCprepare(meth_query)
+  meth_se <- meth_se[, substr(colnames(meth_se), 14, 15) == "01"]
+  saveRDS(meth_se, "coad_meth_se.rds")
+}
+
+# MLH1 promoter, ~1 kb around TSS (hg38); mean beta of the probes in it, one value per patient
+mlh1_region <- GRanges("chr3", IRanges(36992300, 36994300))
+mlh1_probes <- names(subsetByOverlaps(rowRanges(meth_se), mlh1_region))
+print(length(mlh1_probes))
+
+beta <- assay(meth_se)[mlh1_probes, , drop = FALSE]
+mlh1_meth <- data.frame(patient = substr(colnames(beta), 1, 12),
+                        meth = colMeans(beta, na.rm = TRUE))
+mlh1_meth <- mlh1_meth[!duplicated(mlh1_meth$patient), ]
+rm(meth_se); invisible(gc())   # free the large methylation object before loading RNA-seq
+
+
+# ---- A5. RNA-seq (MLH1 expression) ------------------------------------------
+# All TCGA-COAD STAR - Counts files, cached as coad_rna_se.rds so later runs skip this step.
+if (file.exists("coad_rna_se.rds")) {
+  rna_se <- readRDS("coad_rna_se.rds")
+} else {
+  rna_query <- GDCquery(project = "TCGA-COAD",
+                        data.category = "Transcriptome Profiling",
+                        data.type = "Gene Expression Quantification",
+                        workflow.type = "STAR - Counts")
+  gdc_download(rna_query, files.per.chunk = 50)
+  rna_se <- GDCprepare(rna_query)
+  saveRDS(rna_se, "coad_rna_se.rds")
+}
+rna_se <- rna_se[, substr(colnames(rna_se), 14, 15) == "01"]
+
+mlh1_row <- which(rowData(rna_se)$gene_name == "MLH1")
+mlh1_expr <- data.frame(patient = substr(colnames(rna_se), 1, 12),
+                        expr = log2(assay(rna_se, "tpm_unstrand")[mlh1_row, ] + 1))
+mlh1_expr <- mlh1_expr[!duplicated(mlh1_expr$patient), ]
+
+
+# ---- A6. Plot 3: MLH1 methylation vs expression ------------------------------
+# Only a few patients have an MSI label, 450K methylation and RNA (most of the subtype cohort
+# was run on the 27K array), so all tumors with methylation and RNA are plotted and the
+# labeled ones are colored.
+df_all <- merge(mlh1_meth, mlh1_expr, by = "patient")
+df_all <- merge(df_all, msi, by = "patient", all.x = TRUE)
+df_all$MSI <- factor(ifelse(is.na(df_all$MSI), "Unknown", as.character(df_all$MSI)),
+                     levels = c("Unknown", "MSS", "MSI-H"))
+df_all <- df_all[order(df_all$MSI), ]
+print(table(df_all$MSI))
+
+ct <- cor.test(df_all$meth, df_all$expr, method = "spearman", exact = FALSE)
+print(ct)
+
+print(table(df_all$MSI[df_all$meth > 0.3]))
+print(tapply(df_all$expr, df_all$meth > 0.3, median))
+
+p3 <- ggplot(df_all, aes(x = meth, y = expr, color = MSI)) +
+  geom_point(aes(size = MSI, alpha = MSI)) +
+  geom_vline(xintercept = 0.3, linetype = "dashed", color = "grey40") +
+  scale_color_manual(values = c("Unknown" = "grey75", "MSS" = "steelblue", "MSI-H" = "firebrick"),
+                     name = "MSI status") +
+  scale_size_manual(values = c("Unknown" = 1.4, "MSS" = 2.4, "MSI-H" = 2.8), guide = "none") +
+  scale_alpha_manual(values = c("Unknown" = 0.6, "MSS" = 0.9, "MSI-H" = 1), guide = "none") +
+  labs(x = "MLH1 promoter methylation (mean beta)",
+       y = "MLH1 expression (log2 TPM + 1)",
+       title = "MLH1 promoter methylation vs expression",
+       subtitle = paste0("n = ", nrow(df_all), " primary tumors; Spearman rho = ",
+                         round(ct$estimate, 2), ", p = ", signif(ct$p.value, 2))) +
+  theme_bw()
+print(p3)
+ggsave("mlh1_meth_vs_expr.png", p3, width = 7, height = 5, dpi = 300)
+
+# Free Part A's large objects before Part B (Part B rebuilds everything it needs)
+rm(maf_df, maf_obj, msih_maf, mss_maf, rna_se); invisible(gc())
+
+
+# =============================================================================
+# PART B. Clinical and RNA-seq (Rei)
+# =============================================================================
+
+# Shared plot style for Part B figures: MSS in blue, MSI-H in red
 msi_cols <- c("MSS" = "steelblue", "MSI-H" = "firebrick")
 theme_set(theme_bw(base_size = 12) + theme(plot.title = element_text(size = 14),
                                            panel.grid.minor = element_blank()))
@@ -71,15 +299,16 @@ theme_set(theme_bw(base_size = 12) + theme(plot.title = element_text(size = 14),
 fmt_p <- function(p) ifelse(p < 0.001, formatC(p, format = "e", digits = 2), signif(p, 2))
 
 
-# ---- 3. MSI status for each patient -----------------------------------------
+# ---- B1. MSI status for each patient ----------------------------------------
 # Each patient's MSI call comes from the curated TCGA colorectal subtype table.
 # MSI-low and "not evaluable" tumors are excluded so the comparison is MSI-H vs MSS only.
+# (Same calls as A1; Part B keeps its own table with the column name MSI_status.)
 subtype <- TCGAquery_subtype(tumor = "coad")
 msi <- subtype[subtype$MSI_status %in% c("MSI-H", "MSS"), c("patient", "MSI_status")]
 msi$MSI_status <- factor(msi$MSI_status, levels = c("MSS", "MSI-H"))
 
 
-# ---- 4. Clinical data: download and clean -----------------------------------
+# ---- B2. Clinical data: download and clean ----------------------------------
 # The BCR Biotab clinical supplement is a set of tab-separated tables (patient, drug,
 # radiation, follow-up). The patient table has one row per patient; its first two rows
 # are column descriptions rather than patients, so they are dropped.
@@ -87,7 +316,7 @@ clin_query <- GDCquery(project = "TCGA-COAD",
                        data.category = "Clinical",
                        data.type = "Clinical Supplement",
                        data.format = "BCR Biotab")
-GDCdownload(clin_query)
+gdc_download(clin_query)
 clinical_tables <- GDCprepare(clin_query)
 clinic <- as.data.frame(clinical_tables$clinical_patient_coad[-c(1, 2), ])
 
@@ -101,7 +330,7 @@ clin <- merge(clinic, msi, by.x = "bcr_patient_barcode", by.y = "patient")
 cat("Clinical cohort:", nrow(clin), "tumors\n"); print(table(clin$MSI_status))
 
 
-# ---- 5. Clinical features tested for association with MSI-H ------------------
+# ---- B3. Clinical features tested for association with MSI-H -----------------
 # Each feature is coded TRUE/FALSE (NA when not recorded).
 # Right-sided (proximal) colon = cecum, ascending colon, hepatic flexure, transverse colon;
 # left-sided (distal) colon    = splenic flexure, descending colon, sigmoid colon, rectosigmoid junction.
@@ -122,7 +351,7 @@ clin$famhx  <- suppressWarnings(as.numeric(clin$family_history_colorectal_cancer
 clin$polyps <- clin$history_colon_polyps == "YES"
 
 
-# ---- 6. Figure 1: clinical forest plot --------------------------------------
+# ---- B4. Figure 1: clinical forest plot -------------------------------------
 # For each feature, a 2x2 table (feature yes/no x MSI-H/MSS) gives:
 #   - an odds ratio (OR) for MSI-H with a 95% Wald confidence interval (OR > 1 = more common in MSI-H)
 #   - a p-value from Fisher's exact test, which suits small groups such as the 37 MSI-H tumors
@@ -176,16 +405,16 @@ p_forest <- ggplot(forest, aes(odds_ratio, feature, colour = dir)) +
 ggsave("Figure1_clinical_features_MSIH_vs_MSS.png", p_forest, width = 11, height = 5.8, dpi = 200)
 
 
-# ---- 7. RNA-seq data: download and prepare ----------------------------------
-# Expression files are downloaded only for primary tumors of patients with an MSI-H or MSS
-# call, which keeps the download to ~170 files instead of ~520.
+# ---- B5. RNA-seq data: download and prepare ---------------------------------
+# Expression files for primary tumors of patients with an MSI-H or MSS call. These files were
+# already downloaded in A5 (which takes every COAD sample), so GDCdownload reuses them.
 rna_query <- GDCquery(project = "TCGA-COAD",
                       data.category = "Transcriptome Profiling",
                       data.type = "Gene Expression Quantification",
                       workflow.type = "STAR - Counts",
                       sample.type = "Primary Tumor",
                       barcode = msi$patient)
-GDCdownload(rna_query, method = "api", files.per.chunk = 20)
+gdc_download(rna_query, method = "api", files.per.chunk = 20)
 rna_se <- GDCprepare(rna_query)
 
 # Keep protein-coding genes and use TPM (transcripts per million), which is normalized for
@@ -211,7 +440,7 @@ z <- t(scale(t(expr)))
 signature_score <- function(gene_set) colMeans(z[gene_set, , drop = FALSE])
 
 
-# ---- 8. Figure 2: immune, checkpoint and stromal expression -----------------
+# ---- B6. Figure 2: immune, checkpoint and stromal expression ----------------
 # Markers chosen to test whether MSI-H tumors are more immune-active:
 #   - cytotoxic T cells and their killing machinery: CD8A, GZMA (granzyme A), PRF1 (perforin)
 #   - interferon-gamma signaling: IFNG and the T-cell-attracting chemokine CXCL9
@@ -266,4 +495,4 @@ p_immune <- ggplot(long, aes(MSI_status, value, fill = MSI_status)) +
 ggsave("Figure2_immune_expression_MSIH_vs_MSS.png", p_immune, width = 13, height = 6.5, dpi = 200)
 
 cat("\nDone. Figures and statistics saved in:", outputs_dir, "\n")
-print(list.files(outputs_dir, pattern = "^Figure"))
+print(list.files(outputs_dir, pattern = "\\.(png|csv)$"))
