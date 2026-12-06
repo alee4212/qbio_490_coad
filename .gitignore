@@ -1,8 +1,14 @@
-# Raw GDC downloads made by COAD_MSI_clinical_RNAseq_analysis.R (re-downloaded on every fresh run)
+# Raw GDC downloads made by COAD_MSI_combined_analysis.R (re-downloaded on every fresh run)
 outputs/GDCdata/
 outputs/MANIFEST.txt
-# Temporary sample-metadata caches that TCGAbiolinks writes into the working directory
+# Data caches written to outputs/ (coad_maf_df.rds, coad_meth_se.rds, coad_rna_se.rds and
+# TCGAbiolinks sample-metadata caches); rebuilt from the GDC on a fresh run
 outputs/*.rds
+# Default plot device file created when the script is run with Rscript
+outputs/Rplots.pdf
+Rplots.pdf
 .Rhistory
 .RData
 .Rproj.user/
+.DS_Store
+outputs/*.tar.gz
