@@ -1,4 +1,4 @@
-# Raw GDC downloads made by final_project_clinical_rnaseq.R (re-downloaded on every fresh run)
+# Raw GDC downloads made by COAD_MSI_clinical_RNAseq_analysis.R (re-downloaded on every fresh run)
 outputs/GDCdata/
 outputs/MANIFEST.txt
 # Temporary sample-metadata caches that TCGAbiolinks writes into the working directory
